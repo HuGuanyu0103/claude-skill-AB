@@ -504,7 +504,81 @@ def run_subtrack_split(bpo_path, c_path, orig_path, commission_path, output_dir,
     return {'out': out_path, 'report': track_report}
 
 
-def run_full_pipeline(input1_path, input2_path, input3_path, output_dir, date_str=None):
+def run_phase4_enrichment(self_service_path, subtrack_path, product_info_path, coupon_csv_path, output_dir, date_str=None):
+    """Phase 4: 后处理 - 补充商品信息字段（三级类目、四级类目、品牌、店铺id、是否有券）+ ID汇总"""
+    if date_str is None:
+        date_str = datetime.now().strftime('%Y-%m-%d')
+
+    print("=" * 60)
+    print(f"AB档询单 Phase 4 - 商品信息补充 - {date_str}")
+    print("=" * 60)
+
+    # 加载商品信息源
+    src = pd.read_excel(product_info_path, dtype={'商品ID': str})
+    src = src.drop_duplicates(subset='商品ID', keep='first')
+    cat_lookup = src.set_index('商品ID')[['三级类目名称', '四级类目名称']]
+    cat_lookup.columns = ['三级类目', '四级类目']
+    brand_lookup = src.set_index('商品ID')['标准品牌名称'] if '标准品牌名称' in src.columns else None
+    shop_lookup = src.set_index('商品ID')['店铺ID'] if '店铺ID' in src.columns else None
+
+    # 加载有券ID
+    coupon_ids = set()
+    if coupon_csv_path and os.path.exists(coupon_csv_path):
+        coupon_ids = set(pd.read_csv(coupon_csv_path, header=None, dtype=str)
+                         .iloc[:, 0].str.strip().str.strip('"'))
+    print(f"  商品信息源: {len(src)} 条, 有券ID: {len(coupon_ids)} 个")
+
+    def enrich(df):
+        for c in ['三级类目', '四级类目', '标准品牌名称', '店铺id', '是否有券']:
+            df = df.drop(columns=[c], errors='ignore')
+        idx = list(df.columns).index('二级类目') + 1
+        df = df.merge(cat_lookup, left_on='商品id', right_index=True, how='left')
+        if brand_lookup is not None:
+            df['标准品牌名称'] = df['商品id'].map(brand_lookup)
+        if shop_lookup is not None:
+            if '店铺id' not in df.columns:
+                col_idx = list(df.columns).index('店铺名称') + 1
+                df['店铺id'] = df['商品id'].map(shop_lookup)
+                df = df[list(df.columns[:col_idx]) + ['店铺id'] + [c for c in df.columns[col_idx:] if c != '店铺id']]
+        if coupon_ids:
+            df['是否有券'] = df['商品id'].astype(str).str.strip().isin(coupon_ids).map({True: '是', False: '否'})
+        new_cols = list(df.columns[:idx]) + ['三级类目', '四级类目'] + [c for c in df.columns[idx:] if c not in ('三级类目', '四级类目')]
+        return df[new_cols]
+
+    # 自助中心
+    print("\n[第一步] 补充自助中心")
+    df_self = pd.read_excel(self_service_path, dtype={'商品id': str})
+    cat_m_before = df_self['商品id'].isin(cat_lookup.index).sum()
+    df_self = enrich(df_self)
+    df_self.to_excel(self_service_path, index=False)
+    coupon_hit = (df_self['是否有券'] == '是').sum() if '是否有券' in df_self.columns else 0
+    print(f"  自助中心: {len(df_self)}行, 类目匹配{df_self['三级类目'].notna().sum()}, 有券{coupon_hit}, 品牌{df_self['标准品牌名称'].notna().sum() if '标准品牌名称' in df_self.columns else 'N/A'}")
+
+    # 分赛道
+    print("\n[第二步] 补充分赛道")
+    sheets = pd.read_excel(subtrack_path, sheet_name=None, dtype={'商品id': str})
+    all_ids = set()
+    with pd.ExcelWriter(subtrack_path, engine='openpyxl') as writer:
+        for sname, df in sheets.items():
+            all_ids.update(df['商品id'].dropna().astype(str).str.strip())
+            df = enrich(df)
+            df.to_excel(writer, sheet_name=sname, index=False)
+    total = sum(len(d) for d in sheets.values())
+    print(f"  分赛道: {total}行")
+
+    # 汇总
+    print("\n[第三步] 生成商品ID汇总")
+    all_ids.update(df_self['商品id'].dropna().astype(str).str.strip())
+    summary = pd.DataFrame(sorted(all_ids), columns=['商品id'])
+    summary_path = os.path.join(output_dir, f'{date_str}-最终商品id汇总.xlsx')
+    summary.to_excel(summary_path, index=False)
+    print(f"  最终商品id汇总: {len(summary)} 条 → {summary_path}")
+
+    print()
+    return {'summary': summary_path, 'total_ids': len(summary)}
+
+
+def run_full_pipeline(input1_path, input2_path, input3_path, output_dir, date_str=None, enrich_info_path=None, enrich_coupon_path=None):
     """完整三阶段流程：Phase1 → Phase2 → Phase3"""
     if date_str is None:
         date_str = datetime.now().strftime('%Y-%m-%d')
@@ -521,6 +595,12 @@ def run_full_pipeline(input1_path, input2_path, input3_path, output_dir, date_st
 
     # Phase 3
     p3 = run_subtrack_split(p2['out7'], p1['out3'], input1_path, input3_path, output_dir, date_str)
+
+    # Phase 4 (optional): 商品信息补充
+    p4 = None
+    if enrich_info_path:
+        p4 = run_phase4_enrichment(p2['out6'], p3['out'], enrich_info_path,
+                                   enrich_coupon_path, output_dir, date_str)
 
     # 汇总报告
     print("\n" + "=" * 70)
@@ -554,14 +634,16 @@ def run_full_pipeline(input1_path, input2_path, input3_path, output_dir, date_st
         if k.startswith('out') and os.path.exists(v):
             print(f"    {os.path.basename(v)}")
     print(f"    {os.path.basename(p3['out'])}")
+    if p4:
+        print(f"    {os.path.basename(p4['summary'])}")
 
-    return {'p1': p1, 'p2': p2, 'p3': p3}
+    return {'p1': p1, 'p2': p2, 'p3': p3, 'p4': p4}
 
 
 if __name__ == '__main__':
     if len(sys.argv) < 3:
         print("用法:")
-        print("  全流程: python ab_pipeline.py <输入表-1.xlsx> <输入表-2.csv> <输入表-3.xlsx> [输出目录]")
+        print("  全流程: python ab_pipeline.py <输入表-1.xlsx> <输入表-2.csv> <输入表-3.xlsx> [输出目录] [--enrich <商品信息.xlsx> <券.csv>]")
         print("  Phase2: python ab_pipeline.py --phase2 <输出表-5.xlsx> <输入表-3.xlsx> [输出目录]")
         sys.exit(1)
 
@@ -572,12 +654,19 @@ if __name__ == '__main__':
         run_phase2(sys.argv[2], sys.argv[3],
                    sys.argv[4] if len(sys.argv) > 4 else os.path.dirname(sys.argv[2]) or '.')
     elif len(sys.argv) >= 4 and not sys.argv[1].startswith('--'):
-        # 全流程模式：3个输入文件
         input1 = sys.argv[1]
         input2 = sys.argv[2]
         input3 = sys.argv[3]
-        output = sys.argv[4] if len(sys.argv) > 4 else os.path.dirname(input1) or '.'
-        run_full_pipeline(input1, input2, input3, output)
+        output = sys.argv[4] if len(sys.argv) > 4 and not sys.argv[4].startswith('--') else os.path.dirname(input1) or '.'
+        # 解析 --enrich 可选参数
+        enrich_info = None
+        enrich_coupon = None
+        for i, arg in enumerate(sys.argv):
+            if arg == '--enrich' and i + 2 < len(sys.argv):
+                enrich_info = sys.argv[i + 1]
+                enrich_coupon = sys.argv[i + 2] if not sys.argv[i + 2].startswith('--') else None
+        run_full_pipeline(input1, input2, input3, output,
+                         enrich_info_path=enrich_info, enrich_coupon_path=enrich_coupon)
     else:
         # Legacy Phase 1 only
         input1 = sys.argv[1]
